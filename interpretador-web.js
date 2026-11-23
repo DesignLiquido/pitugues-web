@@ -36,11 +36,32 @@ class InterpretadorWeb extends pitugues_1.InterpretadorPitugues {
             }
         });
     }
+    vincularElementosImportacao(declaracao, modulo) {
+        if (declaracao.simboloTudo !== null) {
+            this.pilhaEscoposExecucao.definirVariavel(declaracao.simboloTudo.lexema, modulo);
+            return;
+        }
+        for (const elemento of declaracao.elementosImportacao) {
+            const componente = modulo.componentes[elemento.lexema];
+            if (componente !== undefined) {
+                this.pilhaEscoposExecucao.definirVariavel(elemento.lexema, componente);
+            }
+        }
+    }
     visitarDeclaracaoImportar(declaracao) {
+        const _super = Object.create(null, {
+            visitarDeclaracaoImportar: { get: () => super.visitarDeclaracaoImportar }
+        });
         return __awaiter(this, void 0, void 0, function* () {
             // TODO: Resolver isso não considerando que é um Literal.
             const caminhoResolvido = declaracao.caminho;
-            return this.logicaComumImportar(caminhoResolvido, declaracao.linha);
+            if (caminhoResolvido.valor === 'testes') {
+                // Reutiliza a implementação nativa do núcleo (registro, módulo e vínculo dos nomes).
+                return _super.visitarDeclaracaoImportar.call(this, declaracao);
+            }
+            const modulo = yield this.logicaComumImportar(caminhoResolvido, declaracao.linha);
+            this.vincularElementosImportacao(declaracao, modulo);
+            return modulo;
         });
     }
     visitarExpressaoImportar(expressao) {

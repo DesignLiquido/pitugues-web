@@ -242,11 +242,32 @@ class InterpretadorWeb extends pitugues_1.InterpretadorPitugues {
             }
         });
     }
+    vincularElementosImportacao(declaracao, modulo) {
+        if (declaracao.simboloTudo !== null) {
+            this.pilhaEscoposExecucao.definirVariavel(declaracao.simboloTudo.lexema, modulo);
+            return;
+        }
+        for (const elemento of declaracao.elementosImportacao) {
+            const componente = modulo.componentes[elemento.lexema];
+            if (componente !== undefined) {
+                this.pilhaEscoposExecucao.definirVariavel(elemento.lexema, componente);
+            }
+        }
+    }
     visitarDeclaracaoImportar(declaracao) {
+        const _super = Object.create(null, {
+            visitarDeclaracaoImportar: { get: () => super.visitarDeclaracaoImportar }
+        });
         return __awaiter(this, void 0, void 0, function* () {
             // TODO: Resolver isso não considerando que é um Literal.
             const caminhoResolvido = declaracao.caminho;
-            return this.logicaComumImportar(caminhoResolvido, declaracao.linha);
+            if (caminhoResolvido.valor === 'testes') {
+                // Reutiliza a implementação nativa do núcleo (registro, módulo e vínculo dos nomes).
+                return _super.visitarDeclaracaoImportar.call(this, declaracao);
+            }
+            const modulo = yield this.logicaComumImportar(caminhoResolvido, declaracao.linha);
+            this.vincularElementosImportacao(declaracao, modulo);
+            return modulo;
         });
     }
     visitarExpressaoImportar(expressao) {
@@ -2910,13 +2931,17 @@ exports.ObjetoData = ObjetoData;
 },{"dayjs":556,"dayjs/locale/pt":558,"dayjs/plugin/customParseFormat":559,"dayjs/plugin/localizedFormat":560,"dayjs/plugin/quarterOfYear":561,"dayjs/plugin/timezone":562,"dayjs/plugin/utc":563,"dayjs/plugin/weekOfYear":564,"dayjs/plugin/weekYear":565}],46:[function(require,module,exports){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.AnalisadorSemanticoBase = void 0;
+exports.AnalisadorSemanticoBase = exports.tiposNumericosPrimitivos = void 0;
 const construtos_1 = require("../construtos");
 const declaracoes_1 = require("../declaracoes");
 const interfaces_1 = require("../interfaces");
 const quebras_1 = require("../quebras");
 const gerenciador_escopos_1 = require("./gerenciador-escopos");
 const tabela_diagnosticos_semanticos_1 = require("./tabela-diagnosticos-semanticos");
+/**
+ * Tipos numéricos primitivos. `numero` e `número` são grafias do mesmo tipo.
+ */
+exports.tiposNumericosPrimitivos = ['inteiro', 'numero', 'número', 'real'];
 /**
  * Essa classe só existe para eliminar redundância entre todos os analisadores
  * semânticos. Por padrão, quando um método não é implementado, ao invés de dar erro,
@@ -2999,10 +3024,10 @@ class AnalisadorSemanticoBase {
                     if (parametro.tipoDado === 'texto' && tipoArgumento !== 'texto') {
                         this.erro(simboloFuncao, `O valor passado para o parâmetro '${parametro.nome.lexema}' (${parametro.tipoDado}) é diferente do esperado pela função (${tipoArgumento}).`);
                     }
-                    else if (['inteiro', 'número', 'real'].includes(parametro.tipoDado)) {
+                    else if (exports.tiposNumericosPrimitivos.includes(parametro.tipoDado)) {
                         // Delegua suporta conversões implícitas entre tipos numéricos, mas não
                         // entre texto e número.
-                        if (!['inteiro', 'número', 'real'].includes(tipoArgumento)) {
+                        if (!exports.tiposNumericosPrimitivos.includes(tipoArgumento)) {
                             this.erro(simboloFuncao, `O valor passado para o parâmetro '${parametro.nome.lexema}' (${parametro.tipoDado}) é diferente do esperado pela função (${tipoArgumento}).`);
                         }
                     }
@@ -3061,7 +3086,7 @@ class AnalisadorSemanticoBase {
             return null;
         }
         if (operadoresMatematicos.includes(binario.operador.tipo)) {
-            const tiposNumericos = ['inteiro', 'número', 'real'];
+            const tiposNumericos = exports.tiposNumericosPrimitivos;
             if (tiposNumericos.includes(tipoEsquerda) && tiposNumericos.includes(tipoDireita)) {
                 // Se um dos lados é 'real', o resultado é 'real'
                 if (tipoEsquerda === 'real' || tipoDireita === 'real') {
@@ -3156,7 +3181,8 @@ class AnalisadorSemanticoBase {
     verificarBlocoRetorna(declaracoes) {
         for (let i = 0; i < declaracoes.length; i++) {
             const declaracao = declaracoes[i];
-            if (declaracao instanceof declaracoes_1.Retorna) {
+            // `falhar` também encerra o caminho de execução.
+            if (declaracao instanceof declaracoes_1.Retorna || declaracao instanceof declaracoes_1.Falhar) {
                 return true;
             }
             if (declaracao instanceof declaracoes_1.Se) {
@@ -3175,19 +3201,22 @@ class AnalisadorSemanticoBase {
         return false;
     }
     verificarSeRetorna(declaracaoSe) {
-        const caminhoEntaoResolvido = declaracaoSe.caminhoEntao;
-        const entaoRetorna = this.verificarBlocoRetorna(caminhoEntaoResolvido.declaracoes);
-        const caminhoSenaoResolvido = declaracaoSe.caminhoSenao;
-        if (!caminhoSenaoResolvido || caminhoSenaoResolvido.declaracoes?.length === 0) {
+        const entaoRetorna = this.verificarCaminhoRetorna(declaracaoSe.caminhoEntao);
+        if (!entaoRetorna || !declaracaoSe.caminhoSenao) {
             return false;
         }
-        if (caminhoSenaoResolvido instanceof declaracoes_1.Se &&
-            caminhoSenaoResolvido.caminhoEntao.declaracoes?.length === 1) {
-            const senaoSeRetorna = this.verificarSeRetorna(caminhoSenaoResolvido);
-            return entaoRetorna && senaoSeRetorna;
+        return this.verificarCaminhoRetorna(declaracaoSe.caminhoSenao);
+    }
+    /**
+     * Verifica se um caminho de `se` sempre retorna. O caminho pode ser
+     * um bloco (`{ ... }`), outro `se` (`senão se`) ou uma única declaração,
+     * quando escrito sem chaves (`se (x) retorna y`).
+     */
+    verificarCaminhoRetorna(caminho) {
+        if (caminho instanceof declaracoes_1.Bloco) {
+            return this.verificarBlocoRetorna(caminho.declaracoes || []);
         }
-        const senaoRetorna = this.verificarBlocoRetorna(declaracaoSe.caminhoSenao.declaracoes);
-        return entaoRetorna && senaoRetorna;
+        return this.verificarBlocoRetorna([caminho]);
     }
     verificarEscolhaRetorna(declaracaoEscolha) {
         let temPadrao = false;
@@ -3648,6 +3677,37 @@ class AnalisadorSemanticoPitugues extends analisador_semantico_base_1.Analisador
                 this.visitarChamadaPorVariavel(entidadeChamadaVariavel, expressao.argumentos);
                 break;
         }
+        return Promise.resolve();
+    }
+    registrarVariaveisImportadas(declaracao) {
+        if (declaracao.simboloTudo) {
+            this.gerenciadorEscopos.declarar(declaracao.simboloTudo.lexema, {
+                nome: declaracao.simboloTudo.lexema,
+                tipo: 'módulo',
+                imutavel: true,
+                valor: undefined,
+                inicializada: true,
+                usada: false,
+                hashArquivo: declaracao.simboloTudo.hashArquivo,
+                linha: declaracao.simboloTudo.linha,
+            });
+            return;
+        }
+        for (const simboloImportado of declaracao.elementosImportacao || []) {
+            this.gerenciadorEscopos.declarar(simboloImportado.lexema, {
+                nome: simboloImportado.lexema,
+                tipo: 'qualquer',
+                imutavel: true,
+                valor: undefined,
+                inicializada: true,
+                usada: false,
+                hashArquivo: simboloImportado.hashArquivo,
+                linha: simboloImportado.linha,
+            });
+        }
+    }
+    async visitarDeclaracaoImportar(declaracao) {
+        this.registrarVariaveisImportadas(declaracao);
         return Promise.resolve();
     }
     resolverSimboloAlvoAtribuicao(alvo) {
@@ -5087,7 +5147,12 @@ const simbolosInicioExpressao = new Set([
     delegua_2.default.SUBTRACAO,
     delegua_2.default.INCREMENTAR,
     delegua_2.default.DECREMENTAR,
-    delegua_2.default.BIT_NOT
+    delegua_2.default.BIT_NOT,
+    delegua_2.default.NÚMERO,
+    delegua_2.default.TIPO,
+    delegua_2.default.LEIA,
+    delegua_2.default.IMPORTAR,
+    delegua_2.default.EXPRESSAO_REGULAR
 ]);
 /**
  * O avaliador sintático (_Parser_) é responsável por transformar os símbolos do Lexador em estruturas de alto nível.
@@ -5418,7 +5483,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             condicao = new construtos_1.Literal(this.hashArquivo, Number(localizacaoVetor.linha), true);
         }
         this.consumir(delegua_2.default.COLCHETE_DIREITO, 'Espero fechamento de colchetes após condição.');
-        const tipoVetor = vetor.tipo;
+        const tipoVetor = this.resolverTipoIteravel(vetor) || 'qualquer';
         if (!tipoVetor.endsWith('[]') && !['qualquer', 'vetor'].includes(tipoVetor)) {
             throw this.erro(localizacaoVetor, `Variável ou constante em 'para cada' não é iterável. Tipo resolvido: ${tipoVetor}.`);
         }
@@ -5690,6 +5755,36 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         }
         throw this.erro(this.simbolos[this.atual], 'Esperado expressão.');
     }
+    /**
+     * Resolve o tipo de uma coleção que está sendo fatiada (ex.: `colecao[1:3]`).
+     * @param colecao O construto da coleção.
+     * @returns O tipo da coleção, se conhecido.
+     */
+    resolverTipoColecaoFatiada(colecao) {
+        if (colecao instanceof construtos_1.Variavel) {
+            try {
+                return this.pilhaEscopos.obterTipoVariavelPorNome(colecao.simbolo.lexema);
+            }
+            catch (erro) {
+                return 'qualquer';
+            }
+        }
+        if (colecao instanceof construtos_1.AcessoMetodoOuPropriedade) {
+            if (colecao.objeto instanceof construtos_1.Isto) {
+                return this.resolverTipoObjetoAcessoMembro(colecao);
+            }
+            // Por convenção, o tipo de `AcessoMetodoOuPropriedade` é o do objeto acessado.
+            const tipoObjeto = this.resolverTipoObjetoAcessoMembro(colecao.objeto);
+            if (tipoObjeto && this.tiposDefinidosEmCodigo[tipoObjeto] instanceof declaracoes_1.Classe) {
+                return this.buscarTipoMembroClasseDefinidaEmCodigo(tipoObjeto, colecao.simbolo.lexema);
+            }
+            return 'qualquer';
+        }
+        if (colecao instanceof construtos_1.Literal && typeof colecao.valor === 'string') {
+            return 'texto';
+        }
+        return colecao.tipo;
+    }
     resolverTipoAcessoIndiceVariavel(expressaoAnterior) {
         let identificadorAcessado = '';
         switch (expressaoAnterior.constructor) {
@@ -5710,7 +5805,8 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             tipoIdentificadorCorrespondente = 'qualquer';
         }
         if (!tipoIdentificadorCorrespondente.endsWith('[]') &&
-            !['dicionário', 'qualquer', 'texto', 'tupla', 'vetor'].includes(tipoIdentificadorCorrespondente)) {
+            !(0, comum_1.ehTipoDicionario)(tipoIdentificadorCorrespondente) &&
+            !['qualquer', 'texto', 'tupla', 'vetor'].includes(tipoIdentificadorCorrespondente)) {
             throw this.erro(this.simbolos[this.atual], `Tipo ${tipoIdentificadorCorrespondente} não suporta acesso por índice.`);
         }
         let tipoAcesso = 'qualquer';
@@ -5766,6 +5862,31 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
                 return null;
         }
     }
+    /**
+     * Tipo de uma propriedade declarada em uma classe definida no código, procurando também
+     * nas superclasses.
+     * @param nomeClasse O tipo do objeto acessado.
+     * @param nomePropriedade O nome do membro acessado.
+     * @returns O tipo da propriedade (`qualquer` se ela não declara tipo), ou `undefined` se
+     *          o tipo não é uma classe conhecida ou o membro não é uma propriedade declarada.
+     */
+    tipoPropriedadeDeClasse(nomeClasse, nomePropriedade) {
+        const visitadas = new Set();
+        let atual = nomeClasse;
+        while (atual && !visitadas.has(atual)) {
+            visitadas.add(atual);
+            const classe = this.tiposDefinidosEmCodigo[atual];
+            if (!(classe instanceof declaracoes_1.Classe)) {
+                return undefined;
+            }
+            const propriedade = classe.propriedades?.find((p) => p.nome.lexema === nomePropriedade);
+            if (propriedade) {
+                return propriedade.tipo || 'qualquer';
+            }
+            atual = classe.superClasses?.[0]?.simbolo?.lexema;
+        }
+        return undefined;
+    }
     async resolverCadeiaChamadas(expressaoAnterior, tipoAnterior = 'qualquer') {
         if (!this.simbolos[this.atual]) {
             return expressaoAnterior;
@@ -5784,8 +5905,15 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
                 }
                 const nome = this.avancarEDevolverAnterior();
                 let tipoInferido = expressaoAnterior.tipo;
+                // Propriedade declarada de uma classe: o tipo do acesso é o da propriedade, não
+                // o do objeto. (Métodos continuam com o tipo do objeto: a inferência da chamada
+                // usa o objeto para encontrar o tipo de retorno.)
+                const tipoPropriedade = this.tipoPropriedadeDeClasse(expressaoAnterior.tipo, nome.lexema);
+                if (tipoPropriedade !== undefined) {
+                    tipoInferido = tipoPropriedade;
+                }
                 // Se não for um dicionário anônimo (ou seja, ser variável ou constante com nome)
-                if (expressaoAnterior.tipo === 'dicionário' &&
+                if ((0, comum_1.ehTipoDicionario)(expressaoAnterior.tipo) &&
                     expressaoAnterior.constructor !== construtos_1.Dicionario) {
                     const elementoMontaoTipos = this.resolverElementoMontao(expressaoAnterior);
                     if (elementoMontaoTipos && nome.lexema in elementoMontaoTipos.subElementos) {
@@ -5820,8 +5948,17 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
                         }
                     }
                     const simboloFechamento = this.consumir(delegua_2.default.COLCHETE_DIREITO, "Esperado ']' após intervalo.");
-                    // Fatiamento sempre retorna uma coleção do mesmo tipo de elemento.
-                    const tipoIntervalo = tipoAcesso + '[]';
+                    // Fatiamento retorna uma coleção do mesmo tipo de elemento.
+                    // Fatiar um texto resulta em texto. Se o tipo da coleção é
+                    // indeterminado, o tipo do fatiamento também é.
+                    const tipoColecao = this.resolverTipoColecaoFatiada(expressaoAnterior);
+                    let tipoIntervalo = tipoAcesso + '[]';
+                    if (tipoColecao === 'texto') {
+                        tipoIntervalo = 'texto';
+                    }
+                    else if (!tipoColecao || tipoColecao === 'qualquer') {
+                        tipoIntervalo = 'qualquer';
+                    }
                     const acessoIntervalo = new construtos_1.AcessoIntervaloVariavel(this.hashArquivo, expressaoAnterior, indiceInicio, indiceFim, indicePasso, simboloFechamento, tipoIntervalo);
                     return await this.resolverCadeiaChamadas(acessoIntervalo);
                 }
@@ -6451,6 +6588,32 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         this.verificarSeSimboloAtualEIgualA(delegua_2.default.PONTO_E_VIRGULA);
         return declaracoes;
     }
+    /**
+     * Resolve o corpo de um laço de repetição. Conforme a gramática, o corpo
+     * pode ser um bloco (`{ ... }`) ou uma única declaração, como em
+     * `para (var i = 0; i < 10; i++) x += i`. Uma declaração única é
+     * envolvida em um bloco, para que o restante do pipeline receba
+     * sempre um `Bloco`.
+     */
+    async corpoLacoRepeticao() {
+        if (this.verificarTipoSimboloAtual(delegua_2.default.CHAVE_ESQUERDA)) {
+            return await this.declaracaoBloco();
+        }
+        const simboloInicio = this.simbolos[this.atual];
+        this.pilhaEscopos.empilhar(new informacao_escopo_1.InformacaoEscopo());
+        try {
+            const retornoDeclaracao = await this.resolverDeclaracaoForaDeBloco();
+            const declaracoes = Array.isArray(retornoDeclaracao)
+                ? retornoDeclaracao
+                : retornoDeclaracao != null
+                    ? [retornoDeclaracao]
+                    : [];
+            return new declaracoes_1.Bloco(this.hashArquivo, Number(simboloInicio.linha), declaracoes);
+        }
+        finally {
+            this.pilhaEscopos.removerUltimo();
+        }
+    }
     declaracaoComentarioMultilinha() {
         let simboloComentario;
         const conteudos = [];
@@ -6474,7 +6637,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
     }
     async logicaComumEnquanto() {
         const condicao = await this.expressao();
-        const corpo = await this.declaracaoBloco();
+        const corpo = await this.corpoLacoRepeticao();
         return {
             condicao,
             corpo,
@@ -6617,7 +6780,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         return new declaracoes_1.Se(condicaoNegada, blocoFalha);
     }
     async logicaComumFazer() {
-        const caminhoFazer = await this.declaracaoBloco();
+        const caminhoFazer = await this.corpoLacoRepeticao();
         this.consumir(delegua_2.default.ENQUANTO, "Esperado declaração do 'enquanto' após o escopo do 'fazer'.");
         const condicaoEnquanto = await this.expressao();
         this.verificarSeSimboloAtualEIgualA(delegua_2.default.PONTO_E_VIRGULA);
@@ -6715,12 +6878,12 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             throw this.erro(simboloPara, `Variável ou constante em 'para cada' não parece ser um dicionário.`);
         }
         const tipoDicionario = dicionario.tipo;
-        if (tipoDicionario !== 'dicionário') {
+        if (!(0, comum_1.ehTipoDicionario)(tipoDicionario) && tipoDicionario !== 'qualquer') {
             throw this.erro(simboloPara, `Variável ou constante em 'para cada' não é um dicionário. Tipo resolvido: ${tipoDicionario}.`);
         }
         this.pilhaEscopos.definirInformacoesVariavel(nomeVariavelChave.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(nomeVariavelChave.lexema, 'qualquer'));
         this.pilhaEscopos.definirInformacoesVariavel(nomeVariavelValor.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(nomeVariavelValor.lexema, 'qualquer'));
-        const corpo = await this.declaracaoBloco();
+        const corpo = await this.corpoLacoRepeticao();
         return {
             nomeVariavelChave,
             nomeVariavelValor,
@@ -6743,14 +6906,15 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         // não é determinável estaticamente — assume-se 'qualquer[]' para não bloquear a iteração.
         let tipoVetor;
         if (vetorOuDicionario.constructor === construtos_1.AcessoIndiceVariavel &&
-            vetorOuDicionario.entidadeChamada.tipo === 'dicionário') {
+            (0, comum_1.ehTipoDicionario)(vetorOuDicionario.entidadeChamada.tipo)) {
             tipoVetor = 'qualquer[]';
         }
         else {
-            tipoVetor = vetorOuDicionario.tipo;
+            tipoVetor = this.resolverTipoIteravel(vetorOuDicionario) || 'qualquer';
         }
         if (!tipoVetor.endsWith('[]') &&
-            !['dicionário', 'qualquer', 'texto', 'vetor'].includes(tipoVetor)) {
+            !(0, comum_1.ehTipoDicionario)(tipoVetor) &&
+            !['qualquer', 'texto', 'vetor'].includes(tipoVetor)) {
             throw this.erro(simboloPara, `Variável ou constante em 'para cada' não é iterável. Tipo resolvido: ${tipoVetor}.`);
         }
         let tipoVariavelIteracao = 'qualquer';
@@ -6758,7 +6922,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             tipoVariavelIteracao = tipoVetor.slice(0, -2);
         }
         this.pilhaEscopos.definirInformacoesVariavel(nomeVariavelIteracao.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(nomeVariavelIteracao.lexema, tipoVariavelIteracao));
-        const corpo = await this.declaracaoBloco();
+        const corpo = await this.corpoLacoRepeticao();
         return {
             variavelIteracao,
             vetor: vetorOuDicionario,
@@ -6807,7 +6971,9 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         if (comParenteses) {
             this.consumir(delegua_2.default.PARENTESE_DIREITO, "Esperado ')' após cláusulas de inicialização, condição e incremento.");
         }
-        const corpo = await this.declaracaoBloco();
+        const corpo = comParenteses
+            ? await this.corpoLacoRepeticao()
+            : await this.declaracaoBloco();
         return {
             inicializador,
             condicao,
@@ -6985,28 +7151,88 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         this.pilhaDecoradores = [];
         return retornos;
     }
+    /**
+     * Resolve o tipo do objeto de um acesso a membro. Para `isto.propriedade`,
+     * usa o tipo declarado da propriedade na classe em análise, já que o
+     * construto em si não carrega essa informação.
+     * @param objeto O objeto do acesso a membro.
+     * @returns O tipo do objeto, se conhecido.
+     */
+    resolverTipoObjetoAcessoMembro(objeto) {
+        if (objeto instanceof construtos_1.AcessoMetodoOuPropriedade &&
+            objeto.objeto instanceof construtos_1.Isto &&
+            this.propriedadesClasseAtualEmAnalise) {
+            const propriedade = this.propriedadesClasseAtualEmAnalise.find((p) => p.nome.lexema === objeto.simbolo.lexema);
+            if (propriedade && propriedade.tipo) {
+                return propriedade.tipo;
+            }
+        }
+        return objeto.tipo;
+    }
+    /**
+     * Busca um membro (método ou propriedade) em uma classe definida em código,
+     * percorrendo também as superclasses.
+     * @param nomeClasse O nome da classe.
+     * @param nomeMembro O nome do membro.
+     * @returns O tipo do membro, ou `undefined` se a classe ou o membro não forem encontrados.
+     */
+    buscarTipoMembroClasseDefinidaEmCodigo(nomeClasse, nomeMembro) {
+        const visitadas = new Set();
+        let nomeAtual = nomeClasse;
+        while (nomeAtual && !visitadas.has(nomeAtual)) {
+            visitadas.add(nomeAtual);
+            const classeDefinida = this.tiposDefinidosEmCodigo[nomeAtual];
+            if (!(classeDefinida instanceof declaracoes_1.Classe)) {
+                return undefined;
+            }
+            const metodo = classeDefinida.metodos?.find((m) => m.simbolo.lexema === nomeMembro);
+            if (metodo) {
+                return metodo.tipo || 'qualquer';
+            }
+            const propriedade = classeDefinida.propriedades?.find((p) => p.nome.lexema === nomeMembro);
+            if (propriedade) {
+                return propriedade.tipo || 'qualquer';
+            }
+            const superClasse = classeDefinida.superClasses?.[0];
+            nomeAtual = superClasse?.simbolo?.lexema;
+        }
+        return undefined;
+    }
+    /**
+     * Resolve o tipo de um iterável de `para cada` ou de lista de compreensão.
+     * Por convenção, `AcessoMetodoOuPropriedade.tipo` carrega o tipo do objeto
+     * acessado, e não do membro. Para objetos de classes definidas em código,
+     * o tipo correto é o do membro: `qualquer` se o membro não é declarado
+     * (por exemplo, propriedade existente apenas em uma subclasse).
+     * @param iteravel O construto iterável.
+     * @returns O tipo do iterável.
+     */
+    resolverTipoIteravel(iteravel) {
+        if (iteravel instanceof construtos_1.AcessoMetodoOuPropriedade) {
+            const tipoObjeto = this.resolverTipoObjetoAcessoMembro(iteravel.objeto);
+            if (tipoObjeto && this.tiposDefinidosEmCodigo[tipoObjeto] instanceof declaracoes_1.Classe) {
+                return (this.buscarTipoMembroClasseDefinidaEmCodigo(tipoObjeto, iteravel.simbolo.lexema) || 'qualquer');
+            }
+            if (iteravel.objeto instanceof construtos_1.Isto) {
+                return this.resolverTipoObjetoAcessoMembro(iteravel) || 'qualquer';
+            }
+        }
+        return iteravel.tipo;
+    }
     logicaComumInferenciaTiposAcessoMetodoOuPropriedade(entidadeChamada) {
         // Algumas coisas podem acontecer aqui.
         // Uma delas é a variável/constante ser uma classe padrão.
         // Isso ocorre quando a importação é feita de uma biblioteca Node.js.
         // Nesse caso, o tipo de `entidadeChamada.objeto` começa com uma letra maiúscula.
-        if (entidadeChamada.objeto.tipo && entidadeChamada.objeto.tipo.match(/^[A-Z]/)) {
-            const tipoObjeto = entidadeChamada.objeto.tipo;
+        const tipoObjetoResolvido = this.resolverTipoObjetoAcessoMembro(entidadeChamada.objeto);
+        // Vetores de classes (ex.: `Classe[]`) são vetores: a inferência segue pelas primitivas.
+        if (tipoObjetoResolvido &&
+            tipoObjetoResolvido.match(/^[A-Z]/) &&
+            !tipoObjetoResolvido.endsWith('[]')) {
+            const tipoObjeto = tipoObjetoResolvido;
             // Classe definida em código (local ou importada de arquivo .delegua) tem precedência.
-            if (tipoObjeto in this.tiposDefinidosEmCodigo) {
-                const classeDefinida = this.tiposDefinidosEmCodigo[tipoObjeto];
-                if (classeDefinida instanceof declaracoes_1.Classe) {
-                    const nomeMembro = entidadeChamada.simbolo.lexema;
-                    const metodo = classeDefinida.metodos?.find((m) => m.simbolo.lexema === nomeMembro);
-                    if (metodo) {
-                        return metodo.tipo || 'qualquer';
-                    }
-                    const propriedade = classeDefinida.propriedades?.find((p) => p.nome.lexema === nomeMembro);
-                    if (propriedade) {
-                        return propriedade.tipo || 'qualquer';
-                    }
-                    return 'qualquer';
-                }
+            if (this.tiposDefinidosEmCodigo[tipoObjeto] instanceof declaracoes_1.Classe) {
+                return (this.buscarTipoMembroClasseDefinidaEmCodigo(tipoObjeto, entidadeChamada.simbolo.lexema) || 'qualquer');
             }
             const tipoCorrespondente = this.tiposDefinidosPorBibliotecas[tipoObjeto];
             if (!tipoCorrespondente) {
@@ -7014,7 +7240,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             }
             if (!(entidadeChamada.simbolo.lexema in tipoCorrespondente.metodos) &&
                 !(entidadeChamada.simbolo.lexema in tipoCorrespondente.propriedades)) {
-                throw new erro_avaliador_sintatico_1.ErroAvaliadorSintatico(entidadeChamada.simbolo, `Membro '${entidadeChamada.simbolo.lexema}' não existe no tipo '${entidadeChamada.objeto.tipo}'.`);
+                throw new erro_avaliador_sintatico_1.ErroAvaliadorSintatico(entidadeChamada.simbolo, `Membro '${entidadeChamada.simbolo.lexema}' não existe no tipo '${tipoObjeto}'.`);
             }
             if (entidadeChamada.simbolo.lexema in tipoCorrespondente.metodos) {
                 const metodoCorrespondente = tipoCorrespondente.metodos[entidadeChamada.simbolo.lexema];
@@ -7041,6 +7267,12 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             if (this.primitivasConhecidas[primitiva].hasOwnProperty(entidadeChamada.simbolo.lexema)) {
                 return this.primitivasConhecidas[primitiva][entidadeChamada.simbolo.lexema].tipo;
             }
+        }
+        // Objeto de tipo indeterminado (`qualquer`, módulo importado etc.): o membro
+        // pode existir em tempo de execução, então não há como afirmar que não existe.
+        if (!tipoObjetoResolvido ||
+            ['qualquer', 'módulo', 'modulo'].includes(tipoObjetoResolvido)) {
+            return 'qualquer';
         }
         throw new erro_avaliador_sintatico_1.ErroAvaliadorSintatico(entidadeChamada.simbolo, `Primitiva '${entidadeChamada.simbolo.lexema}' não existe.`);
     }
@@ -7103,7 +7335,12 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
                         return entidadeChamadaReferenciaFuncao.tipo;
                     case construtos_1.Variavel:
                         const entidadeChamadaVariavel = entidadeChamadaChamada;
-                        return entidadeChamadaVariavel.tipo;
+                        // Funções declaradas são registradas com tipo 'função<X>'.
+                        // O resultado da chamada tem o tipo de retorno X.
+                        const correspondenciaFuncao = (entidadeChamadaVariavel.tipo || '').match(/^função<(.+)>$/);
+                        return correspondenciaFuncao
+                            ? correspondenciaFuncao[1]
+                            : entidadeChamadaVariavel.tipo;
                 }
                 break;
             case construtos_1.FuncaoConstruto:
@@ -7200,7 +7437,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
                     inicializadores[indice] = this.garantirTipoReal(inicializadores[indice]);
                 }
                 const inicializador = inicializadores[indice];
-                const informacaoSintatica = tipo === 'dicionário'
+                const informacaoSintatica = (0, comum_1.ehTipoDicionario)(tipo)
                     ? this.resolverInformacaoElementoSintaticoDeDicionario(inicializador)
                     : new informacao_elemento_sintatico_1.InformacaoElementoSintatico(identificador.lexema, tipoInferido);
                 this.pilhaEscopos.definirInformacoesVariavel(identificador.lexema, informacaoSintatica);
@@ -7268,7 +7505,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             if (tipoExplicito && tipo === 'real') {
                 inicializadores[indice] = this.garantirTipoReal(inicializadores[indice]);
             }
-            if (tipo !== 'dicionário') {
+            if (!(0, comum_1.ehTipoDicionario)(tipo)) {
                 this.pilhaEscopos.definirInformacoesVariavel(identificador.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(identificador.lexema, tipo));
             }
             else {
@@ -7386,14 +7623,14 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
                 throw this.erro(retornosNaoVazios[0].simboloChave, `Função declara explicitamente 'vazio', mas usa expressão 'retorna' com tipo de retorno diferente de vazio.`);
             }
         }
-        const tiposRetornos = new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo));
+        const tiposRetornos = (0, comum_1.unificarGrafiasNumero)(new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo)));
         // Não usar `tiposRetornos.size > 0` aqui: esse conjunto já descarta
         // retornos de tipo 'qualquer' (ex.: `retorna x * y` com parâmetros sem
         // tipo). Um `retorna` com valor de tipo indeterminado ainda conta como
         // retorno explícito, senão a função seria incorretamente inferida como
         // 'vazio' em vez de 'qualquer'.
         let retornaChamadoExplicitamente = expressoesRetorna.some((e) => e.valor !== undefined);
-        if (tiposRetornos.size > 1 && tipoRetorno !== 'qualquer') {
+        if ((0, comum_1.unificarTiposNumericosDeRetorno)(tiposRetornos, tipoRetorno).size > 1 && tipoRetorno !== 'qualquer') {
             let tiposEncontrados = Array.from(tiposRetornos).reduce((acumulador, valor) => (acumulador += valor + ', '), '');
             tiposEncontrados = tiposEncontrados.slice(0, -2);
             throw this.erro(parenteseEsquerdo, `Função retorna valores com mais de um tipo. Tipo esperado: ${tipoRetorno}. Tipos encontrados: ${tiposEncontrados}.`);
@@ -7559,7 +7796,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             for (const declaracao of corpo) {
                 expressoesRetorna = expressoesRetorna.concat((0, comum_1.buscarRetornos)(declaracao));
             }
-            const tiposRetornos = new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo));
+            const tiposRetornos = (0, comum_1.unificarGrafiasNumero)(new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo)));
             const retornaChamadoExplicitamente = tiposRetornos.size > 0;
             tiposRetornos.delete('qualquer');
             if (tipoRetorno === 'qualquer') {
@@ -7640,7 +7877,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
                         for (const declaracao of corpoAcessor) {
                             expressoesRetornaAcessor = expressoesRetornaAcessor.concat((0, comum_1.buscarRetornos)(declaracao));
                         }
-                        const tiposRetornosAcessor = new Set(expressoesRetornaAcessor.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo));
+                        const tiposRetornosAcessor = (0, comum_1.unificarGrafiasNumero)(new Set(expressoesRetornaAcessor.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo)));
                         const retornaExplicitamenteAcessor = tiposRetornosAcessor.size > 0;
                         tiposRetornosAcessor.delete('qualquer');
                         if (tiposRetornosAcessor.size > 0) {
@@ -7803,6 +8040,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         const metodos = [];
         const propriedades = [];
         this.metodosClasseAtualEmAnalise = metodos;
+        this.propriedadesClasseAtualEmAnalise = propriedades;
         await this.compreenderMembros('publico', false, false, ehAbstrata, ehEstrangeira, metodos, propriedades);
         this.consumir(delegua_2.default.CHAVE_DIREITA, "Esperado '}' após o escopo da classe.");
         // Verificação em tempo de análise: classe deve implementar todos os contratos das interfaces.
@@ -7862,6 +8100,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         this.tiposDefinidosEmCodigo[definicaoClasse.simbolo.lexema] = definicaoClasse;
         this.superclasseAtual = undefined;
         this.metodosClasseAtualEmAnalise = undefined;
+        this.propriedadesClasseAtualEmAnalise = undefined;
         return definicaoClasse;
     }
     /**
@@ -7916,7 +8155,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
             for (const declaracao of corpo) {
                 expressoesRetorna = expressoesRetorna.concat((0, comum_1.buscarRetornos)(declaracao));
             }
-            const tiposRetornos = new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo));
+            const tiposRetornos = (0, comum_1.unificarGrafiasNumero)(new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo)));
             const retornaChamadoExplicitamente = tiposRetornos.size > 0;
             tiposRetornos.delete('qualquer');
             if (tipoRetorno === 'qualquer') {
@@ -8175,6 +8414,34 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
      * É separada da inicialização do avaliador sintático, pois é necessário manipular essa
      * inicialização de outra forma em `delegua-node`.
      */
+    /**
+     * Registra antecipadamente, com tipo 'qualquer', os nomes das funções
+     * declaradas no nível superior do arquivo. Assim, uma função (ou método)
+     * pode chamar outra função declarada mais adiante no mesmo arquivo, como
+     * ocorre em tempo de execução. O tipo real é registrado quando a
+     * declaração da função é efetivamente avaliada.
+     */
+    predeclararFuncoesDeNivelSuperior() {
+        let profundidade = 0;
+        for (let i = 0; i < this.simbolos.length - 1; i++) {
+            const simbolo = this.simbolos[i];
+            switch (simbolo.tipo) {
+                case delegua_2.default.CHAVE_ESQUERDA:
+                    profundidade++;
+                    break;
+                case delegua_2.default.CHAVE_DIREITA:
+                    profundidade--;
+                    break;
+                case delegua_2.default.FUNCAO:
+                case delegua_2.default.FUNÇÃO:
+                    const proximo = this.simbolos[i + 1];
+                    if (profundidade === 0 && proximo.tipo === delegua_2.default.IDENTIFICADOR) {
+                        this.pilhaEscopos.definirInformacoesVariavel(proximo.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(proximo.lexema, 'qualquer'));
+                    }
+                    break;
+            }
+        }
+    }
     inicializarPilhaEscopos() {
         this.pilhaEscopos = new pilha_escopos_1.PilhaEscopos();
         this.pilhaEscopos.empilhar(new informacao_escopo_1.InformacaoEscopo());
@@ -8350,6 +8617,7 @@ class AvaliadorSintatico extends avaliador_sintatico_base_1.AvaliadorSintaticoBa
         this.interfacesDeclaradas = {};
         this.montaoTipos = new montao_tipos_1.MontaoTipos();
         this.inicializarPilhaEscopos();
+        this.predeclararFuncoesDeNivelSuperior();
         let declaracoes = [];
         while (!this.estaNoFinal()) {
             await this.resolverDecoradores();
@@ -8376,6 +8644,9 @@ exports.AvaliadorSintatico = AvaliadorSintatico;
 },{"../bibliotecas/primitivas-dicionario":78,"../bibliotecas/primitivas-numero":79,"../bibliotecas/primitivas-texto":80,"../bibliotecas/primitivas-vetor":81,"../construtos":114,"../construtos/tuplas":133,"../declaracoes":164,"../inferenciador":183,"../informacao-elemento-sintatico":184,"../lexador/simbolo":294,"../tipos-de-dados/delegua":296,"../tipos-de-simbolos/delegua":301,"./avaliador-sintatico-base":52,"./comum":54,"./elemento-montao-tipos":62,"./erro-avaliador-sintatico":63,"./informacao-escopo":65,"./montao-tipos":68,"./pilha-escopos":69,"browser-process-hrtime":507}],54:[function(require,module,exports){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.ehTipoDicionario = ehTipoDicionario;
+exports.unificarGrafiasNumero = unificarGrafiasNumero;
+exports.unificarTiposNumericosDeRetorno = unificarTiposNumericosDeRetorno;
 exports.buscarRetornos = buscarRetornos;
 exports.logicaDescobertaRetornoFuncao = logicaDescobertaRetornoFuncao;
 exports.registrarPrimitiva = registrarPrimitiva;
@@ -8426,6 +8697,49 @@ function* buscarRetornosEmSe(construtoSe) {
             break;
     }
 }
+/**
+ * `numero` e `número` são grafias do mesmo tipo. Ao coletar os tipos de
+ * retorno de uma função, ambas não devem contar como tipos distintos.
+ * Mantém a grafia que aparece primeiro.
+ * @param tipos Conjunto de tipos de retorno encontrados.
+ * @returns O mesmo conjunto, com as grafias de número unificadas.
+ */
+/**
+ * `dicionario` e `dicionário` são grafias do mesmo tipo.
+ * @param tipo O tipo a verificar.
+ * @returns Verdadeiro se o tipo é dicionário, em qualquer das grafias.
+ */
+function ehTipoDicionario(tipo) {
+    return tipo === 'dicionário' || tipo === 'dicionario';
+}
+function unificarGrafiasNumero(tipos) {
+    if (tipos.has('numero') && tipos.has('número')) {
+        const primeira = Array.from(tipos).find((t) => t === 'numero' || t === 'número');
+        tipos.delete(primeira === 'numero' ? 'número' : 'numero');
+    }
+    return tipos;
+}
+const tiposNumericos = ['número', 'numero', 'inteiro', 'real', 'longo'];
+/**
+ * Tipos de retorno a comparar com o tipo declarado de uma função. Quando o tipo declarado
+ * é numérico (`número`, `inteiro`, `real` ou `longo`), todos os tipos numéricos dos
+ * retornos contam como um só, porque são representados como números primitivos e são
+ * intercambiáveis, como na validação de argumentos. Assim, `retorna 0` (literal `número`)
+ * e `retorna resultado` (variável `inteiro`) podem coexistir numa função `: inteiro`.
+ * @param tipos Os tipos dos retornos, já com as grafias de número unificadas.
+ * @param tipoRetorno O tipo de retorno declarado da função.
+ * @returns Um novo conjunto, com os tipos numéricos reduzidos a `tipoRetorno`.
+ */
+function unificarTiposNumericosDeRetorno(tipos, tipoRetorno) {
+    if (!tiposNumericos.includes(tipoRetorno)) {
+        return new Set(tipos);
+    }
+    const unificados = new Set();
+    for (const tipo of tipos) {
+        unificados.add(tiposNumericos.includes(tipo) ? tipoRetorno : tipo);
+    }
+    return unificados;
+}
 function buscarRetornos(declaracao) {
     let retornasEncontrados = [];
     switch (declaracao.constructor) {
@@ -8455,11 +8769,11 @@ function logicaDescobertaRetornoFuncao(avaliadorSintatico, declaracoesDaFuncao, 
             throw avaliadorSintatico.erro(retornosNaoVazios[0].simboloChave, `Função declara explicitamente 'vazio', mas usa expressão 'retorna' com tipo de retorno diferente de vazio.`);
         }
     }
-    const tiposRetornos = new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo));
+    const tiposRetornos = unificarGrafiasNumero(new Set(expressoesRetorna.filter((e) => e.tipo !== 'qualquer').map((e) => e.tipo)));
     let retornaChamadoExplicitamente = tiposRetornos.size > 0;
     // Verifica se há retornos com valores (incluindo retornos 'qualquer')
     let temRetornosComValor = expressoesRetorna.some((e) => e.valor !== null && e.valor !== undefined);
-    if (tiposRetornos.size > 1 && tipoRetorno !== 'qualquer') {
+    if (unificarTiposNumericosDeRetorno(tiposRetornos, tipoRetorno).size > 1 && tipoRetorno !== 'qualquer') {
         let tiposEncontrados = Array.from(tiposRetornos).reduce((acumulador, valor) => (acumulador += valor + ', '), '');
         tiposEncontrados = tiposEncontrados.slice(0, -2);
         throw avaliadorSintatico.erro(simboloParaErros, `Função retorna valores com mais de um tipo. Tipo esperado: ${tipoRetorno}. Tipos encontrados: ${tiposEncontrados}.`);
@@ -9186,10 +9500,16 @@ const avaliador_sintatico_base_1 = require("../avaliador-sintatico-base");
 class AvaliadorSintaticoPitugues extends avaliador_sintatico_base_1.AvaliadorSintaticoBase {
     constructor(performance = false) {
         super();
+        // Precisa de inicializador aqui (e não apenas na `constructor`): um campo
+        // de classe sem inicializador roda como `= undefined` logo após `super()`
+        // (semântica `useDefineForClassFields`), o que quebraria
+        // `inicializarPilhaEscopos()` caso o valor fosse atribuído só depois.
+        this.tiposDeFerramentasExternas = {};
         this.atual = 0;
         this.blocos = 0;
         this.performance = performance;
         this.intuirTipoQualquerParaIdentificadores = false;
+        this.existeImportacaoCoringa = false;
         this.escopos = [];
         this.pilhaDecoradores = [];
         this.pilhaEscopos = new pilha_escopos_1.PilhaEscopos();
@@ -9231,6 +9551,12 @@ class AvaliadorSintaticoPitugues extends avaliador_sintatico_base_1.AvaliadorSin
             if (this.primitivasConhecidas[primitiva].hasOwnProperty(entidadeChamada.simbolo.lexema)) {
                 return this.primitivasConhecidas[primitiva][entidadeChamada.simbolo.lexema].tipo;
             }
+        }
+        // 'módulo' é um tipo opaco (usado por integrações externas, como o Liquido,
+        // para objetos cujo formato não é conhecido em tempo de análise estática).
+        // Não há como validar a existência do membro, então assumimos 'qualquer'.
+        if (entidadeChamada.objeto.tipo === 'módulo') {
+            return 'qualquer';
         }
         throw new erro_avaliador_sintatico_1.ErroAvaliadorSintatico(entidadeChamada.simbolo, `Primitiva '${entidadeChamada.simbolo.lexema}' não existe.`);
     }
@@ -9787,7 +10113,12 @@ class AvaliadorSintaticoPitugues extends avaliador_sintatico_base_1.AvaliadorSin
                             .obterTipoVariavelPorNome(simboloIdentificador.lexema);
                     }
                     catch (erro) {
-                        throw this.erro(simboloIdentificador, erro.message);
+                        if (this.existeImportacaoCoringa) {
+                            tipoOperando = 'qualquer';
+                        }
+                        else {
+                            throw this.erro(simboloIdentificador, erro.message);
+                        }
                     }
                 }
                 return new construtos_1.Variavel(this.hashArquivo, simboloIdentificador, tipoOperando);
@@ -10415,20 +10746,51 @@ class AvaliadorSintaticoPitugues extends avaliador_sintatico_base_1.AvaliadorSin
         else {
             declaracao.simboloTudo = nomeModulo;
         }
+        await this.registrarAliasImportacao(declaracao);
         return Promise.resolve(declaracao);
     }
     async declaracaoImportarDe() {
         const nomeModulo = this.consumir(pitugues_2.default.IDENTIFICADOR, "Esperado nome do módulo após 'de'.");
         const caminho = new construtos_1.Literal(nomeModulo.hashArquivo, Number(nomeModulo.linha), nomeModulo.lexema);
         this.consumir(pitugues_2.default.IMPORTAR, "Esperado 'importar' após nome do módulo em declaração 'de ... importar'.");
+        if (this.verificarSeSimboloAtualEIgualA(pitugues_2.default.MULTIPLICACAO)) {
+            const declaracao = new declaracoes_1.Importar(caminho);
+            declaracao.simboloTudo = this.simboloAnterior();
+            this.existeImportacaoCoringa = true;
+            return Promise.resolve(declaracao);
+        }
         const elementosImportacao = [];
+        const elementosImportacaoComo = [];
         do {
             const elemento = this.consumir(pitugues_2.default.IDENTIFICADOR, 'Esperado identificador de elemento a ser importado.');
             elementosImportacao.push(elemento);
+            if (this.verificarSeSimboloAtualEIgualA(pitugues_2.default.COMO)) {
+                const alias = this.consumir(pitugues_2.default.IDENTIFICADOR, "Esperado identificador após 'como' em importação seletiva.");
+                elementosImportacaoComo.push({ elemento, alias });
+            }
         } while (this.verificarSeSimboloAtualEIgualA(pitugues_2.default.VIRGULA));
         const declaracao = new declaracoes_1.Importar(caminho);
         declaracao.elementosImportacao = elementosImportacao;
+        declaracao.elementosImportacaoComo = elementosImportacaoComo;
+        await this.registrarAliasImportacao(declaracao);
         return Promise.resolve(declaracao);
+    }
+    async registrarAliasImportacao(declaracao) {
+        if (declaracao.simboloTudo) {
+            this.pilhaEscopos.definirInformacoesVariavel(declaracao.simboloTudo.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(declaracao.simboloTudo.lexema, 'qualquer'));
+        }
+        if (declaracao.elementosImportacao) {
+            for (const elemento of declaracao.elementosImportacao) {
+                this.pilhaEscopos.definirInformacoesVariavel(elemento.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(elemento.lexema, 'qualquer'));
+            }
+            for (const { alias } of declaracao.elementosImportacaoComo) {
+                this.pilhaEscopos.definirInformacoesVariavel(alias.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(alias.lexema, 'qualquer'));
+            }
+        }
+        else {
+            const alias = this.avancarEDevolverAnterior();
+            this.pilhaEscopos.definirInformacoesVariavel(alias.lexema, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(alias.lexema, 'qualquer'));
+        }
     }
     async declaracaoTente() {
         const simboloTente = this.simboloAnterior();
@@ -10999,6 +11361,18 @@ class AvaliadorSintaticoPitugues extends avaliador_sintatico_base_1.AvaliadorSin
         this.pilhaEscopos.definirInformacoesVariavel('vetor', new informacao_elemento_sintatico_1.InformacaoElementoSintatico('vetor', 'vetor', true, [
             new informacao_elemento_sintatico_1.InformacaoElementoSintatico('iteravel', 'qualquer'),
         ]));
+        for (const tipos of Object.values(this.tiposDeFerramentasExternas)) {
+            for (const [nomeTipo, tipo] of Object.entries(tipos)) {
+                if (!nomeTipo || !tipo) {
+                    continue;
+                }
+                if (nomeTipo in this.tiposDefinidosEmCodigo) {
+                    this.erros.push(new erro_avaliador_sintatico_1.ErroAvaliadorSintatico(new lexador_1.Simbolo(pitugues_2.default.IDENTIFICADOR, nomeTipo, nomeTipo, 0, 0), `Tipo '${nomeTipo}' de ferramenta externa conflita com tipo já definido em código.`));
+                    continue;
+                }
+                this.pilhaEscopos.definirInformacoesVariavel(nomeTipo, new informacao_elemento_sintatico_1.InformacaoElementoSintatico(nomeTipo, tipo));
+            }
+        }
     }
     async analisar(retornoLexador, hashArquivo) {
         const inicioAnalise = (0, browser_process_hrtime_1.default)();
@@ -17971,6 +18345,29 @@ exports.default = {
             '## Formas de uso\n',
         exemploCodigo: 'dicionário.itens()',
     },
+    obter: {
+        tipoRetorno: 'qualquer',
+        argumentos: [
+            new informacao_elemento_sintatico_1.InformacaoElementoSintatico('chave', 'qualquer', true, [], 'A chave a ser buscada no dicionário.'),
+            new informacao_elemento_sintatico_1.InformacaoElementoSintatico('valorPadrao', 'qualquer', false, [], 'O valor devolvido quando a chave não existe. Se omitido, é `nulo`.'),
+        ],
+        implementacao: (interpretador, valor, chave, valorPadrao) => Promise.resolve(Object.prototype.hasOwnProperty.call(valor, chave)
+            ? valor[chave]
+            : valorPadrao === undefined
+                ? null
+                : valorPadrao),
+        assinaturaFormato: 'dicionário.obter(chave: qualquer, valorPadrao?: qualquer)',
+        documentacao: '# `dicionário.obter(chave, valorPadrao)`\n\n' +
+            'Devolve o valor associado à chave. Se a chave não existe, devolve `valorPadrao`, ou `nulo` se ele for omitido.\n' +
+            '\n\n ## Exemplo de Código\n' +
+            '\n\n```delegua\n' +
+            'var d = {"a": 1}\n' +
+            'escreva(d.obter("a", 0)) // 1\n' +
+            'escreva(d.obter("b", 0)) // 0\n' +
+            'escreva(d.obter("b")) // nulo\n```' +
+            '\n\n## Formas de uso\n',
+        exemploCodigo: 'dicionário.obter("minhaChave", valorPadrao)',
+    },
     remover: {
         tipoRetorno: 'lógico',
         argumentos: [new informacao_elemento_sintatico_1.InformacaoElementoSintatico('chave', 'texto')],
@@ -18109,7 +18506,7 @@ const implementacaoParticao = (interpretador, texto, separador, ...args) => {
     return Promise.resolve(tupla);
 };
 exports.implementacaoParticao = implementacaoParticao;
-exports.default = {
+const primitivas = {
     aparar: {
         tipoRetorno: 'texto',
         argumentos: [],
@@ -18469,6 +18866,20 @@ exports.default = {
         exemploCodigo: 'texto.tudoMinúsculo()',
     },
 };
+/**
+ * `contem` (e `contém`) é sinônimo de `inclui`.
+ */
+const sinonimoInclui = (nome) => ({
+    ...primitivas.inclui,
+    assinaturaFormato: 'texto.' + nome + '(elemento: texto)',
+    documentacao: '# `texto.' + nome + '(elemento)`\n\n' +
+        'Sinônimo de `texto.inclui(elemento)`. ' +
+        'Devolve `verdadeiro` se o elemento está contido, e `falso` em caso contrário.',
+    exemploCodigo: 'texto.' + nome + '(elemento)',
+});
+primitivas.contem = sinonimoInclui('contem');
+primitivas.contém = sinonimoInclui('contém');
+exports.default = primitivas;
 
 },{"../construtos":114,"../excecoes":180,"../informacao-elemento-sintatico":184}],81:[function(require,module,exports){
 "use strict";
@@ -18488,7 +18899,7 @@ const mapaConstrutoresTupla = {
     9: construtos_1.Noneto,
     10: construtos_1.Deceto,
 };
-exports.default = {
+const primitivas = {
     adicionar: {
         tipoRetorno: 'qualquer[]',
         argumentos: [
@@ -18881,6 +19292,20 @@ exports.default = {
         exemploCodigo: 'vetor.tamanho()',
     },
 };
+/**
+ * `contem` (e `contém`) é sinônimo de `inclui`.
+ */
+const sinonimoInclui = (nome) => ({
+    ...primitivas.inclui,
+    assinaturaFormato: 'vetor.' + nome + '(elemento: qualquer)',
+    documentacao: '# `vetor.' + nome + '(elemento)`\n\n' +
+        'Sinônimo de `vetor.inclui(elemento)`. ' +
+        'Devolve `verdadeiro` se o elemento está contido, e `falso` em caso contrário.',
+    exemploCodigo: 'vetor.' + nome + '(elemento)',
+});
+primitivas.contem = sinonimoInclui('contem');
+primitivas.contém = sinonimoInclui('contém');
+exports.default = primitivas;
 
 },{"../construtos":114,"../excecoes":180,"../inferenciador":183,"../informacao-elemento-sintatico":184}],82:[function(require,module,exports){
 "use strict";
@@ -19879,6 +20304,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.ExpressaoRegular = void 0;
 class ExpressaoRegular {
     constructor(hashArquivo, simbolo, valor) {
+        this.tipo = 'qualquer';
         this.linha = Number(simbolo.linha);
         this.hashArquivo = hashArquivo;
         this.valor = valor;
@@ -20029,6 +20455,7 @@ exports.ImportarComoConstruto = void 0;
  */
 class ImportarComoConstruto {
     constructor(caminho) {
+        this.tipo = 'qualquer';
         this.hashArquivo = caminho.hashArquivo;
         this.linha = caminho.linha;
         this.caminho = caminho;
@@ -20223,16 +20650,46 @@ exports.Literal = Literal;
 
 },{}],119:[function(require,module,exports){
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Logico = void 0;
+const delegua_1 = __importDefault(require("../tipos-de-simbolos/delegua"));
 class Logico {
     constructor(hashArquivo, esquerda, operador, direita) {
         this.negado = false;
+        this.tipo = 'qualquer';
         this.linha = esquerda.linha;
         this.hashArquivo = hashArquivo;
         this.esquerda = esquerda;
         this.operador = operador;
         this.direita = direita;
+        this.tipo = this.deduzirTipo();
+    }
+    /**
+     * Dedução de tipos para expressões lógicas.
+     * - `em` e `contém` resultam em `lógico`.
+     * - `e` e `ou` entre dois lógicos resultam em `lógico`. Entre dois números são operações
+     *   bit a bit e resultam em número. Nos demais casos, o resultado é um dos operandos,
+     *   então o tipo é `qualquer`.
+     * @returns O tipo deduzido.
+     */
+    deduzirTipo() {
+        if ([delegua_1.default.EM, delegua_1.default.CONTEM].includes(this.operador.tipo)) {
+            return 'lógico';
+        }
+        const tipoEsquerda = this.esquerda?.tipo;
+        const tipoDireita = this.direita?.tipo;
+        const logicos = ['logico', 'lógico'];
+        if (logicos.includes(tipoEsquerda) && logicos.includes(tipoDireita)) {
+            return 'lógico';
+        }
+        const numericos = ['número', 'numero', 'inteiro', 'real', 'longo'];
+        if (numericos.includes(tipoEsquerda) && numericos.includes(tipoDireita)) {
+            return tipoEsquerda === tipoDireita ? tipoEsquerda : 'número';
+        }
+        return 'qualquer';
     }
     aceitar(visitante) {
         return visitante.visitarExpressaoLogica(this);
@@ -20248,7 +20705,7 @@ class Logico {
 }
 exports.Logico = Logico;
 
-},{}],120:[function(require,module,exports){
+},{"../tipos-de-simbolos/delegua":301}],120:[function(require,module,exports){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Morsa = void 0;
@@ -20455,6 +20912,8 @@ exports.TipoDe = void 0;
  */
 class TipoDe {
     constructor(hashArquivo, simbolo, valor) {
+        // `tipo de x` resulta no nome do tipo, um texto.
+        this.tipo = 'texto';
         this.linha = Number(simbolo.linha);
         this.hashArquivo = hashArquivo;
         this.valor = valor;
@@ -21448,6 +21907,7 @@ class Importar extends declaracao_1.Declaracao {
         super(caminho.linha, caminho.hashArquivo);
         this.simboloTudo = null;
         this.elementosImportacao = [];
+        this.elementosImportacaoComo = [];
         this.caminho = caminho;
     }
     async aceitar(visitante) {
@@ -22658,67 +23118,75 @@ async function visitarExpressaoAcessoIntervaloVariavel(interpretador, expressao)
     return resultadoFatiado;
 }
 function carregarBibliotecasGlobais(pilhaEscoposExecucao) {
-    pilhaEscoposExecucao.definirVariavel('aleatorio', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.aleatorio));
-    pilhaEscoposExecucao.definirVariavel('aleatório', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.aleatorio));
-    pilhaEscoposExecucao.definirVariavel('aleatorioEntre', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.aleatorioEntre));
-    pilhaEscoposExecucao.definirVariavel('aleatórioEntre', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.aleatorioEntre));
-    pilhaEscoposExecucao.definirVariavel('algum', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.algum));
-    pilhaEscoposExecucao.definirVariavel('arredondar', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.arredondar));
-    pilhaEscoposExecucao.definirVariavel('clonar', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.clonar));
-    pilhaEscoposExecucao.definirVariavel('encontrar', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrar));
-    pilhaEscoposExecucao.definirVariavel('encontrarIndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarIndice));
-    pilhaEscoposExecucao.definirVariavel('encontrarÍndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarIndice));
-    pilhaEscoposExecucao.definirVariavel('encontrarUltimo', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimo));
-    pilhaEscoposExecucao.definirVariavel('encontrarÚltimo', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimo));
-    pilhaEscoposExecucao.definirVariavel('encontrarUltimoIndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimoIndice));
-    pilhaEscoposExecucao.definirVariavel('encontrarÚltimoÍndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimoIndice));
-    pilhaEscoposExecucao.definirVariavel('filtrarPor', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.filtrarPor));
-    pilhaEscoposExecucao.definirVariavel('incluido', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.incluido));
-    pilhaEscoposExecucao.definirVariavel('incluído', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.incluido));
+    // Registra a variável e, para funções padrão, guarda o nome com que foram
+    // registradas, usado para representá-las como texto (ex.: `escreva(real)`).
+    const definir = (nome, valor) => {
+        if (valor instanceof funcao_padrao_1.FuncaoPadrao && !valor.nome) {
+            valor.nome = nome;
+        }
+        pilhaEscoposExecucao.definirVariavel(nome, valor);
+    };
+    definir('aleatorio', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.aleatorio));
+    definir('aleatório', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.aleatorio));
+    definir('aleatorioEntre', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.aleatorioEntre));
+    definir('aleatórioEntre', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.aleatorioEntre));
+    definir('algum', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.algum));
+    definir('arredondar', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.arredondar));
+    definir('clonar', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.clonar));
+    definir('encontrar', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrar));
+    definir('encontrarIndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarIndice));
+    definir('encontrarÍndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarIndice));
+    definir('encontrarUltimo', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimo));
+    definir('encontrarÚltimo', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimo));
+    definir('encontrarUltimoIndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimoIndice));
+    definir('encontrarÚltimoÍndice', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.encontrarUltimoIndice));
+    definir('filtrarPor', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.filtrarPor));
+    definir('incluido', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.incluido));
+    definir('incluído', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.incluido));
     const funcaoInteiro = new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.inteiro);
     funcaoInteiro.MAXIMO = 2147483647;
     funcaoInteiro.MÁXIMO = 2147483647;
     funcaoInteiro.MINIMO = -2147483648;
     funcaoInteiro.MÍNIMO = -2147483648;
-    pilhaEscoposExecucao.definirVariavel('inteiro', funcaoInteiro);
+    definir('inteiro', funcaoInteiro);
     const funcaoLongo = new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.longo);
     funcaoLongo.MAXIMO = globalThis.BigInt('9223372036854775807');
     funcaoLongo.MÁXIMO = globalThis.BigInt('9223372036854775807');
     funcaoLongo.MINIMO = globalThis.BigInt('-9223372036854775808');
     funcaoLongo.MÍNIMO = globalThis.BigInt('-9223372036854775808');
-    pilhaEscoposExecucao.definirVariavel('longo', funcaoLongo);
-    pilhaEscoposExecucao.definirVariavel('intervalo', new funcao_padrao_1.FuncaoPadrao(3, bibliotecaGlobal.intervalo));
-    pilhaEscoposExecucao.definirVariavel('mapear', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.mapear));
-    pilhaEscoposExecucao.definirVariavel('maximo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.maximo));
-    pilhaEscoposExecucao.definirVariavel('máximo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.maximo));
-    pilhaEscoposExecucao.definirVariavel('minimo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.minimo));
-    pilhaEscoposExecucao.definirVariavel('mínimo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.minimo));
+    definir('longo', funcaoLongo);
+    definir('intervalo', new funcao_padrao_1.FuncaoPadrao(3, bibliotecaGlobal.intervalo));
+    definir('mapear', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.mapear));
+    definir('maximo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.maximo));
+    definir('máximo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.maximo));
+    definir('minimo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.minimo));
+    definir('mínimo', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.minimo));
     const funcaoNumero = new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.numero);
     funcaoNumero.MAXIMO = Number.MAX_VALUE;
     funcaoNumero.MÁXIMO = Number.MAX_VALUE;
     funcaoNumero.MINIMO = -Number.MAX_VALUE;
     funcaoNumero.MÍNIMO = -Number.MAX_VALUE;
-    pilhaEscoposExecucao.definirVariavel('numero', funcaoNumero);
-    pilhaEscoposExecucao.definirVariavel('número', funcaoNumero);
-    pilhaEscoposExecucao.definirVariavel('ordenar', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.ordenar));
-    pilhaEscoposExecucao.definirVariavel('paraCada', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.paraCada));
-    pilhaEscoposExecucao.definirVariavel('primeiroEmCondicao', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.primeiroEmCondicao));
-    pilhaEscoposExecucao.definirVariavel('primeiroEmCondição', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.primeiroEmCondicao));
+    definir('numero', funcaoNumero);
+    definir('número', funcaoNumero);
+    definir('ordenar', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.ordenar));
+    definir('paraCada', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.paraCada));
+    definir('primeiroEmCondicao', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.primeiroEmCondicao));
+    definir('primeiroEmCondição', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.primeiroEmCondicao));
     const funcaoReal = new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.real);
     funcaoReal.MAXIMO = Number.MAX_VALUE;
     funcaoReal.MÁXIMO = Number.MAX_VALUE;
     funcaoReal.MINIMO = -Number.MAX_VALUE;
     funcaoReal.MÍNIMO = -Number.MAX_VALUE;
-    pilhaEscoposExecucao.definirVariavel('real', funcaoReal);
-    pilhaEscoposExecucao.definirVariavel('reduzir', new funcao_padrao_1.FuncaoPadrao(3, bibliotecaGlobal.reduzir));
-    pilhaEscoposExecucao.definirVariavel('somar', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.somar));
-    pilhaEscoposExecucao.definirVariavel('tamanho', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.tamanho));
-    pilhaEscoposExecucao.definirVariavel('texto', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.texto));
-    pilhaEscoposExecucao.definirVariavel('todos', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.todos));
-    pilhaEscoposExecucao.definirVariavel('todosEmCondicao', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.todosEmCondicao));
-    pilhaEscoposExecucao.definirVariavel('todosEmCondição', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.todosEmCondicao));
-    pilhaEscoposExecucao.definirVariavel('tupla', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.tupla));
-    pilhaEscoposExecucao.definirVariavel('vetor', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.vetor));
+    definir('real', funcaoReal);
+    definir('reduzir', new funcao_padrao_1.FuncaoPadrao(3, bibliotecaGlobal.reduzir));
+    definir('somar', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.somar));
+    definir('tamanho', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.tamanho));
+    definir('texto', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.texto));
+    definir('todos', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.todos));
+    definir('todosEmCondicao', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.todosEmCondicao));
+    definir('todosEmCondição', new funcao_padrao_1.FuncaoPadrao(2, bibliotecaGlobal.todosEmCondicao));
+    definir('tupla', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.tupla));
+    definir('vetor', new funcao_padrao_1.FuncaoPadrao(1, bibliotecaGlobal.vetor));
 }
 function pontoEntradaAjuda(funcao, topico) {
     if (!funcao) {
@@ -24091,6 +24559,8 @@ async function executarUmPassoNoEscopo(interpretador) {
  */
 async function executarUltimoEscopoComandoContinuar(interpretador, manterEspacoMemoria = false, naoVerificarPrimeiraExecucao = false) {
     const ultimoEscopo = interpretador.pilhaEscoposExecucao.topoDaPilha();
+    // O escopo de nível superior fica logo acima do escopo global.
+    const ehEscopoRaiz = interpretador.pilhaEscoposExecucao.elementos() <= 2;
     let retornoExecucao;
     try {
         for (; !(retornoExecucao instanceof quebras_1.Quebra || (retornoExecucao && retornoExecucao.valorRetornado instanceof quebras_1.Quebra)) &&
@@ -24120,17 +24590,13 @@ async function executarUltimoEscopoComandoContinuar(interpretador, manterEspacoM
         return retornoExecucao;
     }
     catch (erro) {
-        // Se estamos dentro de uma declaração tente, re-lança o erro
-        // para que o bloco pegue possa capturá-lo
-        if (interpretador.emDeclaracaoTente) {
+        const declaracaoAtual = ultimoEscopo.declaracoes[ultimoEscopo.declaracaoAtual];
+        interpretador.registrarErro(erro, declaracaoAtual?.linha ?? -1, declaracaoAtual?.hashArquivo ?? -1, ehEscopoRaiz);
+        // Dentro de `tente`, o erro é relançado para que `pegue` o capture.
+        // Fora do escopo raiz, o erro é propagado para interromper a execução.
+        if (interpretador.emDeclaracaoTente || !ehEscopoRaiz) {
             throw erro;
         }
-        const declaracaoAtual = ultimoEscopo.declaracoes[ultimoEscopo.declaracaoAtual];
-        interpretador.erros.push({
-            erroInterno: erro,
-            linha: declaracaoAtual?.linha ?? -1,
-            hashArquivo: declaracaoAtual?.hashArquivo ?? -1,
-        });
     }
     finally {
         if (!interpretador.pontoDeParadaAtivo && interpretador.comando !== 'adentrarEscopo') {
@@ -24978,6 +25444,11 @@ async function visitarExpressaoAcessoMetodoOuPropriedade(interpretador, expressa
     if (primitiva) {
         return new estruturas_1.MetodoPrimitiva(nomeObjeto, objeto, primitiva.implementacao, expressao.simbolo.lexema, tipoObjeto);
     }
+    // A partir daqui, presume-se que o objeto é uma das estruturas
+    // de Delégua.
+    if (objeto instanceof estruturas_1.DeleguaModulo) {
+        return objeto.componentes[expressao.simbolo.lexema] || null;
+    }
     // Fallback para propriedades simples do objeto
     if (objeto.hasOwnProperty && objeto.hasOwnProperty(expressao.simbolo.lexema)) {
         return objeto[expressao.simbolo.lexema];
@@ -25247,6 +25718,8 @@ const pilha_escopos_execucao_pitugues_1 = require("./pilha-escopos-execucao-pitu
 const estruturas_1 = require("../../estruturas");
 const bibliotecaGlobalPitugues = __importStar(require("../../../bibliotecas/dialetos/pitugues/biblioteca-global"));
 const comum = __importStar(require("./comum"));
+const registro_testes_1 = require("../../../bibliotecas/testes/registro-testes");
+const modulo_testes_1 = require("../../../bibliotecas/testes/modulo-testes");
 class InterpretadorPitugues extends interpretador_1.Interpretador {
     constructor(diretorioBase, performance = false, funcaoDeRetorno = null, funcaoDeRetornoMesmaLinha = null) {
         super(diretorioBase, performance, funcaoDeRetorno, funcaoDeRetornoMesmaLinha);
@@ -25307,12 +25780,12 @@ class InterpretadorPitugues extends interpretador_1.Interpretador {
         }
     }
     /**
-     * Sobrescreve `executarBloco` para marcar escopos de chamadas de função com
-     * `tipo: 'funcao'`. Quando `ambiente` é fornecido, a chamada vem de
-     * `DeleguaFuncao.chamar`, que repassa o espaço de memória dos parâmetros.
-     * Isso permite que `PilhaEscoposExecucaoPitugues` identifique fronteiras de
-     * função e aplique a semântica LEGB corretamente.
-     */
+    * Sobrescreve `executarBloco` para marcar escopos de chamadas de função com
+    * `tipo: 'funcao'`. Quando `ambiente` é fornecido, a chamada vem de
+    * `DeleguaFuncao.chamar`, que repassa o espaço de memória dos parâmetros.
+    * Isso permite que `PilhaEscoposExecucaoPitugues` identifique fronteiras de
+    * função e aplique a semântica LEGB corretamente.
+    */
     executarBloco(declaracoes, ambiente) {
         if (ambiente !== undefined && ambiente !== null) {
             const escopoFuncao = {
@@ -25342,6 +25815,9 @@ class InterpretadorPitugues extends interpretador_1.Interpretador {
         if (objeto instanceof estruturas_1.DescritorTipoClasse) {
             return await objeto.obterEstatico(expressao.nomeMetodo, this);
         }
+        if (objeto instanceof estruturas_1.DeleguaModulo) {
+            return objeto.componentes[expressao.nomeMetodo] || null;
+        }
         return comum.visitarExpressaoAcessoMetodo(this, expressao, variavelObjeto);
     }
     async visitarExpressaoAcessoMetodoOuPropriedade(expressao) {
@@ -25352,6 +25828,9 @@ class InterpretadorPitugues extends interpretador_1.Interpretador {
         }
         if (objeto instanceof estruturas_1.DescritorTipoClasse) {
             return await objeto.obterEstatico(expressao.simbolo.lexema, this);
+        }
+        if (objeto instanceof estruturas_1.DeleguaModulo) {
+            return objeto.componentes[expressao.simbolo.lexema] || null;
         }
         return comum.visitarExpressaoAcessoMetodoOuPropriedade(this, expressao, variavelObjeto);
     }
@@ -25409,9 +25888,9 @@ class InterpretadorPitugues extends interpretador_1.Interpretador {
         return resultado;
     }
     /**
-     * Normaliza o valor resolvido para um array iterável.
-     * Converte dicionários em listas de Duplas e strings em listas de caracteres.
-     */
+    * Normaliza o valor resolvido para um array iterável.
+    * Converte dicionários em listas de Duplas e strings em listas de caracteres.
+    */
     prepararListaParaIteracao(valor, declaracao) {
         let valorFinal = this.resolverValor(valor);
         const ehDicionario = declaracao.vetorOuDicionario.tipo === 'dicionário';
@@ -25427,9 +25906,9 @@ class InterpretadorPitugues extends interpretador_1.Interpretador {
         return valorFinal;
     }
     /**
-     * Resolve a lógica de atribuição das variáveis no escopo.
-     * Suporta variáveis simples ou pares (Dupla).
-     */
+    * Resolve a lógica de atribuição das variáveis no escopo.
+    * Suporta variáveis simples ou pares (Dupla).
+    */
     definirVariaveisIteracao(variavel, elemento) {
         if (variavel instanceof construtos_1.Variavel) {
             this.pilhaEscoposExecucao.definirVariavel(variavel.simbolo.lexema, this.resolverValor(elemento));
@@ -25554,10 +26033,44 @@ class InterpretadorPitugues extends interpretador_1.Interpretador {
         const novaChamada = new construtos_1.Chamada(chamadaOriginal.hashArquivo, chamadaOriginal.entidadeChamada, [expressao.esquerda, ...chamadaOriginal.argumentos]);
         return await this.avaliar(novaChamada);
     }
+    async visitarDeclaracaoImportar(declaracao) {
+        const resultadoCaminho = await this.avaliar(declaracao.caminho);
+        const caminho = this.resolverValor(resultadoCaminho);
+        if (caminho === 'testes') {
+            this.registroTestes = new registro_testes_1.RegistroTestes();
+            const modulo = (0, modulo_testes_1.construirModuloDeTestes)(this, this.registroTestes);
+            if (declaracao.simboloTudo !== null) {
+                if (declaracao.simboloTudo.lexema === '*') {
+                    for (const [nome, componente] of Object.entries(modulo.componentes)) {
+                        this.pilhaEscoposExecucao.definirVariavel(nome, componente);
+                    }
+                }
+                else {
+                    this.pilhaEscoposExecucao.definirVariavel(declaracao.simboloTudo.lexema, modulo);
+                }
+            }
+            else {
+                for (const elemento of declaracao.elementosImportacao) {
+                    const componente = modulo.componentes[elemento.lexema];
+                    if (componente !== undefined) {
+                        this.pilhaEscoposExecucao.definirVariavel(elemento.lexema, componente);
+                    }
+                }
+                for (const { elemento, alias } of declaracao.elementosImportacaoComo) {
+                    const componente = modulo.componentes[elemento.lexema];
+                    if (componente !== undefined) {
+                        this.pilhaEscoposExecucao.definirVariavel(alias.lexema, componente);
+                    }
+                }
+            }
+            return modulo;
+        }
+        return Promise.reject('Importação de arquivos não suportada neste interpretador. Use delegua-node para importações de arquivos.');
+    }
 }
 exports.InterpretadorPitugues = InterpretadorPitugues;
 
-},{"../../../bibliotecas/dialetos/pitugues/biblioteca-global":72,"../../../construtos":114,"../../../excecoes":180,"../../../inferenciador":183,"../../../quebras":295,"../../encadear":248,"../../estruturas":258,"../../interpretador":269,"./comum":243,"./pilha-escopos-execucao-pitugues":247}],247:[function(require,module,exports){
+},{"../../../bibliotecas/dialetos/pitugues/biblioteca-global":72,"../../../bibliotecas/testes/modulo-testes":83,"../../../bibliotecas/testes/registro-testes":84,"../../../construtos":114,"../../../excecoes":180,"../../../inferenciador":183,"../../../quebras":295,"../../encadear":248,"../../estruturas":258,"../../interpretador":269,"./comum":243,"./pilha-escopos-execucao-pitugues":247}],247:[function(require,module,exports){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.PilhaEscoposExecucaoPitugues = void 0;
@@ -26532,7 +27045,7 @@ class FuncaoPadrao extends chamavel_1.Chamavel {
      * @returns {string} A representação da função como texto.
      */
     paraTexto() {
-        return `<função-padrão nome=${this.simbolo?.lexema || '(função anônima)'} />`;
+        return `<função-padrão nome=${this.nome || this.simbolo?.lexema || '(função anônima)'} />`;
     }
     /**
      * Método utilizado pelo VSCode para representar esta função quando impressa.
@@ -27274,6 +27787,12 @@ class InterpretadorBase {
         this.interfaceEntradaSaida = undefined;
         this.funcaoVerificarIteracao = undefined;
         this.emDeclaracaoTente = false;
+        /**
+         * Erros já registrados em `this.erros`. Um erro é registrado uma única vez,
+         * no ponto mais interno em que é capturado, e depois propagado até o escopo
+         * raiz (ou até um `tente`).
+         */
+        this.errosRegistrados = new WeakSet();
         // typeName → methodName → DeleguaFuncao
         this.extensoesGlobais = new Map();
         // hashArquivo → typeName → methodName → DeleguaFuncao
@@ -27828,7 +28347,21 @@ class InterpretadorBase {
         if (typeof esquerda === 'number' && typeof direita === 'bigint') {
             return BigInt(esquerda) == direita;
         }
+        // Nomes de tipos devolvidos por `tipo de` são acentuados (ex.: 'lógico'),
+        // mas também podem ser escritos sem acento (ex.: 'logico').
+        if (typeof esquerda === 'string' && typeof direita === 'string' && esquerda !== direita) {
+            return this.normalizarNomeTipo(esquerda) === this.normalizarNomeTipo(direita);
+        }
         return esquerda === direita;
+    }
+    /**
+     * Normaliza um nome de tipo acentuado para a grafia sem acento.
+     * Textos que não são nomes de tipos são devolvidos sem alteração.
+     * @param texto O texto a normalizar.
+     * @returns O texto normalizado.
+     */
+    normalizarNomeTipo(texto) {
+        return InterpretadorBase.grafiasNomesTipos[texto] ?? texto;
     }
     /**
      * Verifica se operandos são números, que podem ser tanto variáveis puras do JavaScript
@@ -28176,7 +28709,7 @@ class InterpretadorBase {
             if (variavelEntidadeChamada === null ||
                 variavelEntidadeChamada === undefined) {
                 return Promise.reject(new excecoes_1.ErroEmTempoDeExecucao(expressao.parentese, 'Chamada de função ou método inexistente: ' +
-                    String(expressao.entidadeChamada), expressao.linha));
+                    this.nomeEntidadeChamada(expressao.entidadeChamada), expressao.linha));
             }
             if (Object.prototype.hasOwnProperty.call(variavelEntidadeChamada, 'valorRetornado')) {
                 variavelEntidadeChamada = variavelEntidadeChamada.valorRetornado;
@@ -28233,15 +28766,8 @@ class InterpretadorBase {
                     return await entidadeChamada.chamar(this, argumentos.map((a) => a && this.resolverValor(a.valor)), simboloChamada);
                 }
                 catch (erro) {
-                    if (this.emDeclaracaoTente) {
-                        return Promise.reject(erro);
-                    }
-                    this.erros.push({
-                        erroInterno: erro,
-                        linha: expressao.linha,
-                        hashArquivo: expressao.hashArquivo,
-                    });
-                    return;
+                    this.registrarErro(erro, expressao.linha, expressao.hashArquivo);
+                    return Promise.reject(erro);
                 }
             }
             // Por algum motivo misterioso, `entidadeChamada instanceof Chamavel` dá `false` em Liquido,
@@ -28281,12 +28807,55 @@ class InterpretadorBase {
             return Promise.reject(new excecoes_1.ErroEmTempoDeExecucao(expressao.parentese, 'Só pode chamar função ou classe.', expressao.linha));
         }
         catch (erro) {
-            this.erros.push({
-                erroInterno: erro,
-                linha: expressao.linha,
-                hashArquivo: expressao.hashArquivo,
-            });
+            // O erro precisa ser propagado: assim, interrompe a execução e pode
+            // ser capturado por `tente ... pegue`. Registrá-lo aqui e continuar
+            // faria a execução seguir com um valor nulo.
+            throw erro;
         }
+    }
+    /**
+     * Registra um erro em tempo de execução, uma única vez.
+     * Erros dentro de `tente` não são registrados, porque serão tratados por `pegue`
+     * (ou registrados por um escopo externo, se nenhum `pegue` os tratar).
+     * @param erro O erro.
+     * @param linha A linha em que o erro ocorreu.
+     * @param hashArquivo O hash do arquivo em que o erro ocorreu.
+     * @param ehEscopoRaiz Se o registro ocorre no escopo raiz. Erros primitivos (ex.: textos),
+     *                     que não podem ser marcados como registrados, só são registrados no escopo raiz.
+     */
+    registrarErro(erro, linha, hashArquivo, ehEscopoRaiz = false) {
+        if (this.emDeclaracaoTente) {
+            return;
+        }
+        if (erro !== null && typeof erro === 'object') {
+            if (this.errosRegistrados.has(erro)) {
+                return;
+            }
+            this.errosRegistrados.add(erro);
+        }
+        else if (!ehEscopoRaiz) {
+            return;
+        }
+        this.erros.push({
+            erroInterno: erro,
+            linha: linha,
+            hashArquivo: hashArquivo,
+        });
+    }
+    /**
+     * Obtém um nome legível para a entidade de uma chamada, para mensagens de erro.
+     * @param entidadeChamada A entidade chamada.
+     * @returns O nome da função ou do método chamado.
+     */
+    nomeEntidadeChamada(entidadeChamada) {
+        const entidade = entidadeChamada;
+        if (typeof entidade?.nomeMetodo === 'string') {
+            return entidade.nomeMetodo;
+        }
+        if (entidade?.simbolo?.lexema) {
+            return entidade.simbolo.lexema;
+        }
+        return entidadeChamada?.constructor?.name || String(entidadeChamada);
     }
     /** Gancho para linguagens definirem lógica de escopo (Pituguês LEGB) ou de memória (Delégua) */
     atribuirVariavel(alvoVariavel, valorResolvido, indice) {
@@ -28477,11 +29046,7 @@ class InterpretadorBase {
                 }
             }
             catch (erro) {
-                this.erros.push({
-                    erroInterno: erro,
-                    linha: declaracao.linha,
-                    hashArquivo: declaracao.hashArquivo,
-                });
+                this.registrarErro(erro, declaracao.linha, declaracao.hashArquivo);
                 return Promise.reject(erro);
             }
             if (declaracao.incrementar) {
@@ -28537,11 +29102,7 @@ class InterpretadorBase {
                 declaracao.posicaoAtual++;
             }
             catch (erro) {
-                this.erros.push({
-                    erroInterno: erro,
-                    linha: declaracao.linha,
-                    hashArquivo: declaracao.hashArquivo,
-                });
+                this.registrarErro(erro, declaracao.linha, declaracao.hashArquivo);
                 return Promise.reject(erro);
             }
         }
@@ -28598,11 +29159,7 @@ class InterpretadorBase {
                 }
             }
             catch (erro) {
-                this.erros.push({
-                    erroInterno: erro,
-                    linha: declaracao.linha,
-                    hashArquivo: declaracao.hashArquivo,
-                });
+                this.registrarErro(erro, declaracao.linha, declaracao.hashArquivo);
                 return Promise.reject(erro);
             }
         }
@@ -28628,11 +29185,7 @@ class InterpretadorBase {
             }
         }
         catch (erro) {
-            this.erros.push({
-                erroInterno: erro,
-                linha: declaracao.linha,
-                hashArquivo: declaracao.hashArquivo,
-            });
+            this.registrarErro(erro, declaracao.linha, declaracao.hashArquivo);
             throw erro;
         }
     }
@@ -28652,11 +29205,7 @@ class InterpretadorBase {
                 }
             }
             catch (erro) {
-                this.erros.push({
-                    erroInterno: erro,
-                    linha: declaracao.linha,
-                    hashArquivo: declaracao.hashArquivo,
-                });
+                this.registrarErro(erro, declaracao.linha, declaracao.hashArquivo);
                 return Promise.reject(erro);
             }
         } while (!(retornoExecucao && retornoExecucao.valorRetornado instanceof quebras_1.Quebra) &&
@@ -28757,11 +29306,8 @@ class InterpretadorBase {
             return null;
         }
         catch (erro) {
-            this.erros.push({
-                erroInterno: erro,
-                linha: declaracao.linha,
-                hashArquivo: declaracao.hashArquivo,
-            });
+            this.registrarErro(erro, declaracao.linha, declaracao.hashArquivo);
+            return Promise.reject(erro);
         }
     }
     /**
@@ -28777,11 +29323,8 @@ class InterpretadorBase {
             return null;
         }
         catch (erro) {
-            this.erros.push({
-                erroInterno: erro,
-                linha: declaracao.linha,
-                hashArquivo: declaracao.hashArquivo,
-            });
+            this.registrarErro(erro, declaracao.linha, declaracao.hashArquivo);
+            return Promise.reject(erro);
         }
     }
     /**
@@ -29444,7 +29987,8 @@ class InterpretadorBase {
             return this.paraTexto(objeto.valor);
         if (objeto instanceof estruturas_1.ObjetoDeleguaClasse ||
             objeto instanceof estruturas_1.DeleguaFuncao ||
-            objeto instanceof estruturas_1.DescritorTipoClasse)
+            objeto instanceof estruturas_1.DescritorTipoClasse ||
+            objeto instanceof estruturas_1.FuncaoPadrao)
             return objeto.paraTexto();
         if (objeto instanceof quebras_1.RetornoQuebra) {
             if (typeof objeto.valor === 'boolean')
@@ -29548,6 +30092,8 @@ class InterpretadorBase {
      */
     executarUltimoEscopo(manterAmbiente = false) {
         const ultimoEscopo = this.pilhaEscoposExecucao.topoDaPilha();
+        // O escopo de nível superior fica logo acima do escopo global.
+        const ehEscopoRaiz = this.pilhaEscoposExecucao.elementos() <= 2;
         let retornoExecucao;
         // Substitui o `finally` original: precisa rodar em toda saída (sucesso, erro síncrono
         // ou rejeição assíncrona), então é chamado explicitamente em cada um desses três casos
@@ -29562,12 +30108,11 @@ class InterpretadorBase {
         const tratarErro = (erro) => {
             try {
                 const declaracaoAtual = ultimoEscopo.declaracoes[ultimoEscopo.declaracaoAtual];
-                if (!this.emDeclaracaoTente) {
-                    this.erros.push({
-                        erroInterno: erro,
-                        linha: declaracaoAtual.linha,
-                        hashArquivo: declaracaoAtual.hashArquivo,
-                    });
+                this.registrarErro(erro, declaracaoAtual?.linha, declaracaoAtual?.hashArquivo, ehEscopoRaiz);
+                // Apenas o escopo raiz encerra a execução com o erro registrado.
+                // Escopos internos (blocos, laços, corpos de funções) propagam o erro,
+                // para que a execução não continue após a falha.
+                if (ehEscopoRaiz && !this.emDeclaracaoTente) {
                     return undefined;
                 }
                 return Promise.reject(erro);
@@ -29624,6 +30169,7 @@ class InterpretadorBase {
     }
     async interpretar(declaracoes, manterAmbiente = false) {
         this.erros = [];
+        this.errosRegistrados = new WeakSet();
         this.emDeclaracaoTente = false;
         this.linhaDeclaracaoAtual = -1;
         this.hashArquivoDeclaracaoAtual = -1;
@@ -29664,6 +30210,17 @@ class InterpretadorBase {
     }
 }
 exports.InterpretadorBase = InterpretadorBase;
+/**
+ * Grafias sem acento de nomes de tipos de Delégua.
+ */
+InterpretadorBase.grafiasNomesTipos = {
+    dicionário: 'dicionario',
+    função: 'funcao',
+    lógico: 'logico',
+    método: 'metodo',
+    módulo: 'modulo',
+    número: 'numero',
+};
 
 },{"../avaliador-sintatico":64,"../bibliotecas/primitivas-dicionario":78,"../bibliotecas/primitivas-vetor":81,"../construtos":114,"../excecoes":180,"../inferenciador":183,"../lexador":287,"../quebras":295,"../tipos-de-dados/delegua":296,"../tipos-de-dados/primitivos":298,"../tipos-de-simbolos/delegua":301,"./encadear":248,"./espaco-memoria":249,"./estruturas":258,"./estruturas/metodo-primitiva":261,"./pilha-escopos-execucao":271,"browser-process-hrtime":507}],269:[function(require,module,exports){
 "use strict";
@@ -29800,7 +30357,7 @@ class Interpretador extends interpretador_base_1.InterpretadorBase {
             if (typeof objeto.valor === 'boolean')
                 return objeto.valor ? 'verdadeiro' : 'falso';
         }
-        if (objeto instanceof estruturas_1.MetodoPrimitiva) {
+        if (objeto instanceof estruturas_1.MetodoPrimitiva || objeto instanceof estruturas_1.FuncaoPadrao) {
             return objeto.paraTexto();
         }
         if (objeto instanceof Date) {
@@ -30021,11 +30578,7 @@ class Interpretador extends interpretador_base_1.InterpretadorBase {
             return retornoExecucao;
         };
         const tratarErro = (erro) => {
-            this.erros.push({
-                erroInterno: erro,
-                linha: enquanto.linha,
-                hashArquivo: enquanto.hashArquivo,
-            });
+            this.registrarErro(erro, enquanto.linha, enquanto.hashArquivo);
             return Promise.reject(erro);
         };
         const proximaIteracao = () => {
@@ -30107,11 +30660,7 @@ class Interpretador extends interpretador_base_1.InterpretadorBase {
                 }
             }
             catch (erro) {
-                this.erros.push({
-                    erroInterno: erro,
-                    linha: fazer.linha,
-                    hashArquivo: fazer.hashArquivo,
-                });
+                this.registrarErro(erro, fazer.linha, fazer.hashArquivo);
                 return Promise.reject(erro);
             }
         } while ((acumularRetornos ||
@@ -30253,11 +30802,7 @@ class Interpretador extends interpretador_base_1.InterpretadorBase {
                 paraCada.posicaoAtual++;
             }
             catch (erro) {
-                this.erros.push({
-                    erroInterno: erro,
-                    linha: paraCada.linha,
-                    hashArquivo: paraCada.hashArquivo,
-                });
+                this.registrarErro(erro, paraCada.linha, paraCada.hashArquivo);
                 return Promise.reject(erro);
             }
         }
@@ -31234,6 +31779,8 @@ class Interpretador extends interpretador_base_1.InterpretadorBase {
      */
     executarUltimoEscopo(manterAmbiente = false) {
         const ultimoEscopo = this.pilhaEscoposExecucao.topoDaPilha();
+        // O escopo de nível superior fica logo acima do escopo global.
+        const ehEscopoRaiz = this.pilhaEscoposExecucao.elementos() <= 2;
         let retornoExecucao = undefined;
         // Substitui o `finally` original: precisa rodar em toda saída (sucesso, erro síncrono
         // ou rejeição assíncrona), então é chamado explicitamente em cada um desses três casos
@@ -31256,12 +31803,11 @@ class Interpretador extends interpretador_base_1.InterpretadorBase {
         const tratarErro = (erro) => {
             try {
                 const declaracaoAtual = ultimoEscopo.declaracoes[ultimoEscopo.declaracaoAtual];
-                if (!this.emDeclaracaoTente) {
-                    this.erros.push({
-                        erroInterno: erro,
-                        linha: declaracaoAtual.linha,
-                        hashArquivo: declaracaoAtual.hashArquivo,
-                    });
+                this.registrarErro(erro, declaracaoAtual?.linha, declaracaoAtual?.hashArquivo, ehEscopoRaiz);
+                // Apenas o escopo raiz encerra a execução com o erro registrado.
+                // Escopos internos (blocos, laços, corpos de funções) propagam o erro,
+                // para que a execução não continue após a falha.
+                if (ehEscopoRaiz && !this.emDeclaracaoTente) {
                     return undefined;
                 }
                 return Promise.reject(erro);
@@ -32867,6 +33413,17 @@ class LexadorPitugues {
                 break;
             case '*':
                 this.inicioSimbolo = this.atual;
+                const terminaLinha = this.atual + 1 >= this.codigo[this.linha].length;
+                if (terminaLinha) {
+                    this.atual += 1;
+                    this.adicionarSimbolo(pitugues_2.default.MULTIPLICACAO);
+                    if (!this.eUltimaLinha()) {
+                        this.linha += 1;
+                        this.atual = 0;
+                        this.analisarIndentacao();
+                    }
+                    break;
+                }
                 this.avancar();
                 if (this.simboloAtual() === '*') {
                     this.avancar();
